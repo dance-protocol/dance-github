@@ -311,3 +311,11 @@ def test_cli_without_token_fails():
 
 def test_main_rejects_http_api_url(capsys):
     assert main(["--repo", "a/b", "--api-url", "http://ghe.example/api/v3"], env={"GH_TOKEN": "x"}) == 2
+
+
+def test_ask_passes_path_and_history_through(pipes):
+    initialize(pipes)
+    out = pipes.call(2, "tools/call", {"name": "ask", "arguments": {"path": "src/app.py", "history": True}})["result"]
+    assert out["isError"] is False
+    assert out["structuredContent"]["file"]["content"] == "print('hello')\n"
+    assert "history_note" in out["structuredContent"]

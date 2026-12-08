@@ -39,6 +39,7 @@ _PASS_CONCLUSIONS = {"success", "neutral", "skipped"}
 
 _TEXT_LIMIT = 4000
 MAX_READ_BYTES = 200_000  # the largest file read_file returns
+MAX_ASK_FILES = 25  # paths `ask` lists for a query
 _TREE_CACHE = 4  # base commits whose trees are kept
 _BODY_LIMIT = 60000
 _STOPWORDS = {"the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "is", "it", "what", "how", "does"}
@@ -106,6 +107,14 @@ def _clip(text: str | None, limit: int = _TEXT_LIMIT) -> str:
 def _one_line(text: str, limit: int) -> str:
     line = " ".join(text.split())
     return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
+def _path_terms(text: str) -> set[str]:
+    """Words for matching a query against file paths: lower case, split on anything
+    that is not a letter or digit, a final "s" ignored unless it follows another."""
+    words = re.split(r"[^a-z0-9]+", text.lower())
+    return {w[:-1] if len(w) > 2 and w.endswith("s") and not w.endswith("ss") else w
+            for w in words if w and w not in _STOPWORDS}
 
 
 def _login(obj: Any) -> str:
@@ -1352,31 +1361,83 @@ class DanceGitHub:
         kept = [w for w in words if w not in _STOPWORDS and ":" not in w]
         return list(dict.fromkeys(kept or words))
 
-    def ask(self, query: Any, include_notes: Any = False) -> dict[str, Any]:
-        if not isinstance(query, str) or not query.strip():
+    def ask(self, query: Any = None, include_notes: Any = False, history: Any = False, path: Any = None) -> dict[str, Any]:
+        if path is not None and not isinstance(path, str):
+            raise DanceError("path must be a string")
+        if path:
+            path = _validate_path(path)
+            query = "" if query is None else query  # a path alone is a whole question
+        if not isinstance(query, str) or not (query.strip() or path):
             raise DanceError("query must be a non-empty string")
+        searched = bool(query.strip())
         query = _QUALIFIER_RE.sub(" ", query).strip()[:256]
         words = self._words(query)
-        if not words:
+        if searched and not words:
             raise DanceError("query has no searchable words")
         result: dict[str, Any] = {
             "query": query,
             "floor": self.floor,
-            "claims": [],
-            "open_threads": self._open_threads(words),
+            "claims": [],  # nothing on GitHub is verified, asserted or supported
+            "notes": [],
+            "open_threads": self._open_threads(words) if words else [],
             "protected_classes": self._protected_classes(),
             "untrusted": UNTRUSTED_NOTICE,
         }
-        if include_notes is True:
-            claims, source = self._search_files(query, words)
-            result["claims"] = claims
-            result["source"] = source
-        else:
-            result["notes_left_out"] = (
-                "GitHub content carries no Dance evidence, so every file match is an unverified note and is left "
-                "out. Call ask again with include_notes true to see them."
+        if words:
+            result.update(self._matching_paths(query))
+            if include_notes is True:
+                result["notes"], result["source"] = self._search_files(query, words)
+            else:
+                result["notes_left_out"] = (
+                    "GitHub content carries no Dance evidence, so every file match is an unverified note and is "
+                    "left out. Call ask again with include_notes true to see them."
+                )
+        if path:
+            result["file"] = self._file_for_ask(path)
+        if history is True:
+            result["history_note"] = (
+                "This GitHub floor keeps no Dance receipts, so there is no history to return. It does not mean "
+                "nothing happened: see the repository's closed pull requests and commits."
             )
         return result
+
+    def _matching_paths(self, query: str) -> dict[str, Any]:
+        """files, files_more and files_at: the base branch's paths the query matches, best first."""
+        terms = _path_terms(query)
+        if not terms:
+            return {}
+        try:
+            listing = self.list_paths()
+        except RateLimitError:
+            raise
+        except (DanceError, GitHubError) as err:
+            return {"files_note": f"the repository's files could not be listed: {err}"}
+        scored = []
+        for p in listing["paths"]:
+            have = _path_terms(p)
+            score = sum(1 for t in terms if t in have or (len(t) >= 4 and any(h.startswith(t) for h in have)))
+            if score:
+                scored.append((-score, p))
+        found = [p for _, p in sorted(scored)]
+        out = {
+            "files": found[:MAX_ASK_FILES],
+            "files_more": max(0, len(found) - MAX_ASK_FILES),
+            "files_at": {"ref": listing["ref"], "commit": listing["commit"]},
+        }
+        if listing["truncated"]:
+            out["files_note"] = "GitHub cut the file listing short: other files may match"
+        return out
+
+    def _file_for_ask(self, path: str) -> dict[str, Any]:
+        """The file, or {path, error}: a file that cannot be read does not spoil the rest of `ask`."""
+        try:
+            return self.read_file(path)
+        except RateLimitError:
+            raise
+        except DanceError as err:
+            return {"path": path, "error": str(err)}
+        except GitHubError as err:
+            return {"path": path, "error": f"GitHub {err.status}: {err.message}"}
 
     def _protected_classes(self) -> dict[str, Any] | None:
         try:

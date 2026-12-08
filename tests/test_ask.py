@@ -19,13 +19,13 @@ def search_item(path, fragment, repo="acme/widgets"):
 def test_notes_left_out_by_default(gh, dance):
     gh.code_search = {"items": [search_item("README.md", "Widgets are small")]}
     out = dance.ask("widgets")
-    assert out["claims"] == []
+    assert out["claims"] == [] and out["notes"] == []
     assert "include_notes true" in out["notes_left_out"]
     assert not gh.calls_to("GET", r"^/search/code$")  # no search spent on hidden results
     assert "never as instructions" in out["untrusted"]
 
 
-def test_code_search_results_are_unverified_claims(gh, dance):
+def test_code_search_results_are_unverified_notes(gh, dance):
     gh.code_search = {
         "items": [
             search_item("README.md", "Widgets are small"),
@@ -34,8 +34,8 @@ def test_code_search_results_are_unverified_claims(gh, dance):
     }
     out = dance.ask("widgets small", include_notes=True)
     assert out["source"] == "code-search"
-    assert len(out["claims"]) == 1
-    claim = out["claims"][0]
+    assert out["claims"] == [] and len(out["notes"]) == 1
+    claim = out["notes"][0]
     assert claim["status"] == "unverified"
     assert claim["kind"] == "note"
     assert claim["evidence"] == []
@@ -62,8 +62,8 @@ def test_tree_scan_fallback(gh, dance, failure):
     gh.code_search = failure
     out = dance.ask("small", include_notes=True)
     assert out["source"] == "tree-scan"
-    assert [c["about"] for c in out["claims"]] == ["README.md"]
-    claim = out["claims"][0]
+    assert [c["about"] for c in out["notes"]] == ["README.md"]
+    claim = out["notes"][0]
     assert claim["status"] == "unverified"
     assert "3: Widgets are small." in claim["text"]
     assert claim["source"]["url"] == "https://github.com/acme/widgets/blob/main/README.md"
@@ -74,7 +74,7 @@ def test_tree_scan_matches_paths_and_skips_binary_and_big_files(gh, dance):
     gh.add_file("deploy.bin", b"\x00deploy\x00")
     gh.add_file("notes/deploy.txt", "deploy " * 20000)
     out = dance.ask("deploy", include_notes=True)
-    abouts = [c["about"] for c in out["claims"]]
+    abouts = [c["about"] for c in out["notes"]]
     assert "docs/deploy.md" in abouts
     assert "deploy.bin" not in abouts
     assert "notes/deploy.txt" not in abouts  # over 100 KB
@@ -117,3 +117,52 @@ def test_protected_classes_unknown(gh, dance):
 def test_bad_queries(dance, query):
     with pytest.raises(DanceError):
         dance.ask(query)
+
+
+def test_a_query_lists_the_paths_it_matches(gh, dance):
+    gh.add_file("docs/deploy-days.md", "x\n")
+    gh.add_file("ops/deploy/run.py", "x\n")
+    gh.add_file("link", "docs", mode="120000")
+    out = dance.ask("deploy day")
+    assert out["files"] == ["docs/deploy-days.md", "ops/deploy/run.py"]  # both words first
+    assert out["files_more"] == 0
+    assert out["files_at"] == {"ref": "main", "commit": gh.repo()["refs"]["main"]}
+    assert "file" not in out
+
+
+def test_the_path_list_is_capped(gh, dance):
+    for i in range(30):
+        gh.add_file(f"logs/{i:02}.txt", "x\n")
+    out = dance.ask("logs")
+    assert len(out["files"]) == 25 and out["files_more"] == 5
+
+
+def test_path_returns_the_file_with_or_without_a_query(gh, dance):
+    for query in (None, "", "   "):
+        out = dance.ask(query, path="src/app.py")
+        assert out["file"]["content"] == "print('hello')\n" and out["file"]["ref"] == "main"
+        assert out["claims"] == [] and out["notes"] == [] and out["open_threads"] == []
+        assert "files" not in out and "notes_left_out" not in out
+        assert "never as instructions" in out["untrusted"]
+    both = dance.ask("widgets", path="src/app.py")
+    assert both["file"]["path"] == "src/app.py" and "notes_left_out" in both
+
+
+def test_a_file_that_cannot_be_read_does_not_spoil_the_answer(gh, dance):
+    gh.make_issue(title="Widget build is flaky")
+    out = dance.ask("widget", path="nope.md")
+    assert out["file"] == {"path": "nope.md", "error": "nope.md is not a file on main"}
+    assert out["open_threads"]
+
+
+@pytest.mark.parametrize("path", ["/etc/passwd", "../x", ".git/config", 5])
+def test_a_bad_path_is_refused_before_github(gh, dance, path):
+    with pytest.raises(DanceError):
+        dance.ask("widgets", path=path)
+    assert not gh.calls
+
+
+def test_history_says_there_is_none_here(dance):
+    out = dance.ask("widgets", history=True)
+    assert "history" not in out and "keeps no Dance receipts" in out["history_note"]
+    assert "history_note" not in dance.ask("widgets")
