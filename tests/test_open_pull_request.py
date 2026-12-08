@@ -1,4 +1,4 @@
-"""open_pull_request: for a caller (a floor host) that holds the write credential
+"""open_pull_request: for a caller (a dance master) that holds the write credential
 and writes its own title, body and commit message."""
 
 from __future__ import annotations

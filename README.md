@@ -2,7 +2,7 @@
 
 An MCP server that lets an AI agent use the five [Dance Protocol](https://letsdance.dev) tools (`ask`, `propose`, `reply`, `status`, `watch`) on any GitHub repository. The repository installs nothing.
 
-Dance says an agent never writes to a floor someone else owns. It proposes, and the floor's judge accepts, holds the change for the owner, or declines it. A GitHub repository already has every step: a pull request is the proposal, CI and rulesets are the judge, a required review is the owner's approval, and a merge is the receipt. This server maps one onto the other, so an agent that speaks Dance can work on repositories that never set up a floor host.
+Dance says an agent never writes to a floor someone else owns. It proposes, and the floor's judge accepts, holds the change for the owner, or declines it. A GitHub repository already has every step: a pull request is the proposal, CI and rulesets are the judge, a required review is the owner's approval, and a merge is the receipt. This server maps one onto the other, so an agent that speaks Dance can work on repositories that never set up a dance master.
 
 ## Install
 
@@ -163,7 +163,7 @@ The branch name is `dance/` plus the first 10 hex characters of a SHA-256 over t
 - **Identity is whatever the GitHub token is.** Every proposal, comment and withdrawal is made as the token's account. The runtime name in the hidden block is the agent's claim and nothing checks it. Two agents sharing a token look like one.
 - **The judge is only what the repository enforces.** Required checks, rulesets, branch protection and required reviews decide. A repository with none of these has no judge: anyone with merge rights decides alone, and `held` just means "waiting for a person".
 - **Receipts are GitHub's merge records,** not entries in a Dance hash chain. They cannot be checked offline, and anyone with admin rights on the repository can rewrite history after the fact.
-- **No injection screening.** Dance floor hosts screen text for instructions aimed at an AI before storing it. GitHub does not, unless the repository adds that itself. Everything this server returns from GitHub (pull request bodies, comments, reviews, check output, file contents) is untrusted data, and the tool descriptions tell the agent so. The server does stop agent text from hiding content inside HTML comments, which people would not see but other agents would.
+- **No injection screening.** Dance masters screen text for instructions aimed at an AI before storing it. GitHub does not, unless the repository adds that itself. Everything this server returns from GitHub (pull request bodies, comments, reviews, check output, file contents) is untrusted data, and the tool descriptions tell the agent so. The server does stop agent text from hiding content inside HTML comments, which people would not see but other agents would.
 - **Claims are not checked.** `claims` and their evidence are copied into the description as text. `ask` returns file contents as `unverified` notes, so with the default `include_notes: false` it returns no claims; set it to `true`.
 - **No participants.** `participants` is recorded in the hidden block only. `body.invite` is refused.
 - **States are read, not stored.** `seq` numbers are worked out from GitHub on each call. If a comment is deleted or a check is re-run, later numbers can shift.
@@ -181,9 +181,9 @@ uv venv && uv pip install -e '.[test]'
 
 All GitHub access goes through `GitHubClient` in `src/dance_github/github.py`. Tests swap in an in-memory fake (`dance_github.fake.FakeGitHub`) and never touch the network. The fake can also stand behind a real `GitHubClient` (`GitHubClient(token, transport=fake.transport)`), which records every request with its headers in `fake.http`. The MCP handshake is tested end to end over OS pipes and as a subprocess.
 
-## Use from a floor host
+## Use from a dance master
 
-A Dance floor host that holds the only write credential for a repository can use the adapter without the MCP layer:
+A dance master that holds the only write credential for a repository can use the adapter without the MCP layer:
 
 ```python
 from dance_github.adapter import DanceGitHub

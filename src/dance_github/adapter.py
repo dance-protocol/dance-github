@@ -538,7 +538,7 @@ class DanceGitHub:
     ) -> dict[str, Any]:
         """Commit `changes` to `branch` in this repository and open a pull request.
 
-        For a caller that holds the write credential itself (a Dance floor host)
+        For a caller that holds the write credential itself (a dance master)
         and writes its own title, body and commit message. No fork, no hidden
         marker, no MCP layer. Safe to call again for the same branch: if a pull
         request from it exists (open or closed) that one is returned with
@@ -554,7 +554,7 @@ class DanceGitHub:
             pr = found[0]
             return self._opened(pr, branch, (pr.get("base") or {}).get("ref"), None, existing=True)
         if not (self._repo().get("permissions") or {}).get("push"):
-            raise DanceError(f"this token cannot push to {self.full}; a floor host needs its own write credential")
+            raise DanceError(f"this token cannot push to {self.full}; a dance master needs its own write credential")
         checked = validate_changes(changes)
         base_branch, base_sha, base_tree, entries, binary = self._base_entries(checked)
         commit = self._write_commit(self.full, base_sha, base_tree, entries, binary, message)
