@@ -12,8 +12,10 @@ import binascii
 import hashlib
 import json
 import re
+import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from typing import Any, Callable
 
 from . import __version__
@@ -36,6 +38,8 @@ _FAIL_CONCLUSIONS = {"failure", "timed_out", "cancelled", "action_required", "st
 _PASS_CONCLUSIONS = {"success", "neutral", "skipped"}
 
 _TEXT_LIMIT = 4000
+MAX_READ_BYTES = 200_000  # the largest file read_file returns
+_TREE_CACHE = 4  # base commits whose trees are kept
 _BODY_LIMIT = 60000
 _STOPWORDS = {"the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "is", "it", "what", "how", "does"}
 _TEXT_EXTS = {
@@ -216,6 +220,9 @@ class DanceGitHub:
         self.fork_wait_s = fork_wait_s
         self._repo_cache: dict[str, Any] | None = None
         self._login_cache: str | None = None
+        # commit -> (tree sha, path index, truncated). A commit never changes.
+        self._trees: OrderedDict[str, tuple[str, dict[str, dict[str, Any]], bool]] = OrderedDict()
+        self._trees_lock = threading.Lock()
 
     # -- identity and repo -------------------------------------------------
 
@@ -386,8 +393,9 @@ class DanceGitHub:
         index = {e["path"]: e for e in data.get("tree", []) if isinstance(e, dict) and "path" in e}
         return index, bool(data.get("truncated"))
 
-    def _lookup_path(self, tree_sha: str, path: str) -> dict[str, Any] | None:
-        """Walk the tree one folder at a time (used when the recursive tree was cut short)."""
+    def _lookup_path(self, tree_sha: str, path: str, *, strict: bool = False) -> dict[str, Any] | None:
+        """Walk the tree one folder at a time (used when the recursive tree was cut short).
+        A file where a folder was expected is returned, or with `strict` is no match."""
         current = tree_sha
         parts = path.split("/")
         for i, part in enumerate(parts):
@@ -398,7 +406,7 @@ class DanceGitHub:
             if i == len(parts) - 1:
                 return entry
             if entry.get("type") != "tree":
-                return entry  # a file where a folder was expected
+                return None if strict else entry  # a file where a folder was expected
             current = entry["sha"]
         return None
 
@@ -476,14 +484,9 @@ class DanceGitHub:
         )
         return str(commit["sha"])
 
-    def _base_entries(
-        self, changes: list[dict[str, Any]]
-    ) -> tuple[str, str, str, list[dict[str, Any]], list[tuple[int, bytes]]]:
-        """Read the base branch and turn validated changes into tree entries.
-
-        Returns (base_branch, base_sha, base_tree, entries, binary)."""
-        repo = self._repo()
-        base_branch = self.base or repo.get("default_branch") or "main"
+    def _base_head(self) -> tuple[str, str]:
+        """The base branch and the commit it points at now."""
+        base_branch = self.base or self._repo().get("default_branch") or "main"
         try:
             ref = self.client.get(f"{self._r}/git/ref/heads/{_q(base_branch)}")
         except RateLimitError:
@@ -492,9 +495,72 @@ class DanceGitHub:
             if err.status == 404:
                 raise DanceError(f"base branch {base_branch!r} not found on {self.full}") from None
             raise
-        base_sha = ref["object"]["sha"]
-        base_tree = self.client.get(f"{self._r}/git/commits/{base_sha}")["tree"]["sha"]
-        index, truncated = self._tree_index(base_tree)
+        return base_branch, ref["object"]["sha"]
+
+    def _tree_at(self, commit: str) -> tuple[str, dict[str, dict[str, Any]], bool]:
+        """(tree sha, path index, truncated) of a commit, read once. Callers do not change the index."""
+        with self._trees_lock:
+            got = self._trees.get(commit)
+            if got is not None:
+                self._trees.move_to_end(commit)
+                return got
+        tree_sha = self.client.get(f"{self._r}/git/commits/{commit}")["tree"]["sha"]
+        got = (tree_sha, *self._tree_index(tree_sha))
+        with self._trees_lock:
+            self._trees[commit] = got
+            while len(self._trees) > _TREE_CACHE:
+                self._trees.popitem(last=False)
+        return got
+
+    # -- reading files -------------------------------------------------------
+
+    def list_paths(self) -> dict[str, Any]:
+        """The regular files on the base branch: {ref, commit, paths, truncated}.
+        `truncated` means GitHub cut the listing short."""
+        ref, commit = self._base_head()
+        _, index, truncated = self._tree_at(commit)
+        paths = sorted(p for p, e in index.items() if e.get("type") == "blob" and e.get("mode") != "120000")
+        return {"ref": ref, "commit": commit, "paths": paths, "truncated": truncated}
+
+    def read_file(self, path: Any, max_bytes: int = MAX_READ_BYTES) -> dict[str, Any]:
+        """One text file on the base branch: {path, ref, commit, size, content}.
+        Raises DanceError for a missing path, a folder, a symbolic link, a
+        submodule, a file over `max_bytes` or one that is not UTF-8 text."""
+        path = _validate_path(path)
+        ref, commit = self._base_head()
+        tree_sha, index, truncated = self._tree_at(commit)
+        entry = index.get(path)
+        if entry is None and truncated:
+            entry = self._lookup_path(tree_sha, path, strict=True)
+        if entry is None:
+            raise DanceError(f"{path} is not a file on {ref}")
+        if entry.get("type") != "blob" or entry.get("mode") == "120000":
+            kind = "a symbolic link" if entry.get("mode") == "120000" else \
+                "a folder" if entry.get("type") == "tree" else "a submodule"
+            raise DanceError(f"{path} is {kind} on {ref}, not a file")
+        too_large = f"{path} is over {max_bytes} bytes, too large to read here"
+        if (entry.get("size") or 0) > max_bytes:
+            raise DanceError(too_large)
+        blob = self.client.get(f"{self._r}/git/blobs/{entry['sha']}")
+        try:
+            raw = base64.b64decode(blob.get("content") or "")
+            if len(raw) > max_bytes:
+                raise DanceError(too_large)
+            content = raw.decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            content = None
+        if content is None or "\x00" in content:
+            raise DanceError(f"{path} is not UTF-8 text")
+        return {"path": path, "ref": ref, "commit": commit, "size": len(raw), "content": content}
+
+    def _base_entries(
+        self, changes: list[dict[str, Any]]
+    ) -> tuple[str, str, str, list[dict[str, Any]], list[tuple[int, bytes]]]:
+        """Read the base branch and turn validated changes into tree entries.
+
+        Returns (base_branch, base_sha, base_tree, entries, binary)."""
+        base_branch, base_sha = self._base_head()
+        base_tree, index, truncated = self._tree_at(base_sha)
 
         entries: list[dict[str, Any]] = []
         binary: list[tuple[int, bytes]] = []
