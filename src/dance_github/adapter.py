@@ -12,8 +12,10 @@ import binascii
 import hashlib
 import json
 import re
+import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from typing import Any, Callable
 
 from . import __version__
@@ -36,6 +38,9 @@ _FAIL_CONCLUSIONS = {"failure", "timed_out", "cancelled", "action_required", "st
 _PASS_CONCLUSIONS = {"success", "neutral", "skipped"}
 
 _TEXT_LIMIT = 4000
+MAX_READ_BYTES = 200_000  # the largest file read_file returns
+MAX_ASK_FILES = 25  # paths `ask` lists for a query
+_TREE_CACHE = 4  # base commits whose trees are kept
 _BODY_LIMIT = 60000
 _STOPWORDS = {"the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "is", "it", "what", "how", "does"}
 _TEXT_EXTS = {
@@ -102,6 +107,14 @@ def _clip(text: str | None, limit: int = _TEXT_LIMIT) -> str:
 def _one_line(text: str, limit: int) -> str:
     line = " ".join(text.split())
     return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
+def _path_terms(text: str) -> set[str]:
+    """Words for matching a query against file paths: lower case, split on anything
+    that is not a letter or digit, a final "s" ignored unless it follows another."""
+    words = re.split(r"[^a-z0-9]+", text.lower())
+    return {w[:-1] if len(w) > 2 and w.endswith("s") and not w.endswith("ss") else w
+            for w in words if w and w not in _STOPWORDS}
 
 
 def _login(obj: Any) -> str:
@@ -189,6 +202,37 @@ def validate_changes(changes: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _check_claim_fields(claims: list[dict[str, Any]]) -> list[str]:
+    """Check the claim fields a dance master acts on, and name those present."""
+    present: set[str] = set()
+    for i, c in enumerate(claims):
+        if "value" in c:
+            if c["value"] is not None and not isinstance(c["value"], (str, int, float, bool)):
+                raise DanceError(f"claims[{i}].value must be a string, number, boolean or null")
+            present.add("value")
+        if "replaces" in c:
+            ids = c["replaces"]
+            if not isinstance(ids, list) or len(ids) > 20 or not all(isinstance(x, str) for x in ids):
+                raise DanceError(f"claims[{i}].replaces must be a list of at most 20 claim ids")
+            if ids:
+                present.add("replaces")
+        if "holds_until" in c:
+            h = c["holds_until"]
+            required = {"type", "repo", "live", "commit"}
+            if (
+                not isinstance(h, dict)
+                or not required <= set(h) <= required | {"path"}
+                or not all(isinstance(v, str) for v in h.values())
+                or h["type"] != "deployed_includes"
+                or not h["live"].startswith("https://")
+            ):
+                raise DanceError(
+                    f"claims[{i}].holds_until must be {{type: deployed_includes, repo, live: https://…, commit, path?}}"
+                )
+            present.add("holds_until")
+    return sorted(present)
+
+
 class DanceGitHub:
     """Implements ask, propose, reply, status and watch on one repository."""
 
@@ -216,6 +260,9 @@ class DanceGitHub:
         self.fork_wait_s = fork_wait_s
         self._repo_cache: dict[str, Any] | None = None
         self._login_cache: str | None = None
+        # commit -> (tree sha, path index, truncated). A commit never changes.
+        self._trees: OrderedDict[str, tuple[str, dict[str, dict[str, Any]], bool]] = OrderedDict()
+        self._trees_lock = threading.Lock()
 
     # -- identity and repo -------------------------------------------------
 
@@ -287,6 +334,10 @@ class DanceGitHub:
         participants = proposal.get("participants") or []
         if not isinstance(participants, list) or not all(isinstance(p, str) for p in participants):
             raise DanceError("proposal.participants must be a list of strings")
+        request_owner = proposal.get("request_owner", False)
+        if not isinstance(request_owner, bool):
+            raise DanceError("proposal.request_owner must be true or false")
+        not_applied = _check_claim_fields(claims) + (["request_owner"] if request_owner else [])
         changes = proposal.get("changes")
         if kind == "change":
             if not changes:
@@ -294,10 +345,23 @@ class DanceGitHub:
                     "on GitHub, kind change needs a non-empty `changes` list (files to put or delete). "
                     "To record claims or a report without file changes, use kind flag."
                 )
-            return self._propose_change(intent, validate_changes(changes), claims, participants)
-        if changes:
+            out = self._propose_change(intent, validate_changes(changes), claims, participants, request_owner)
+        elif changes:
             raise DanceError("changes only apply to kind change")
-        return self._propose_issue(kind, intent, claims, participants)
+        else:
+            out = self._propose_issue(kind, intent, claims, participants, request_owner)
+        if not_applied:
+            where = (
+                "This pull request already existed and its description was not changed."
+                if out.get("existing")
+                else "They are written in the description as unverified text."
+            )
+            out["not_applied"] = not_applied
+            out["not_applied_note"] = (
+                "This GitHub floor keeps no claims: nothing is superseded, expired or recorded as asserted, and no "
+                f"owner hold is added. The repository's reviewers decide. {where}"
+            )
+        return out
 
     def _thread_marker(self, kind: str, intent: str, participants: list[str], **extra: Any) -> dict[str, Any]:
         data = {
@@ -318,6 +382,7 @@ class DanceGitHub:
         claims: list[dict[str, Any]],
         marker: dict[str, Any],
         changes: list[dict[str, Any]] | None = None,
+        request_owner: bool = False,
     ) -> str:
         login = self._safe_login()
         lines = [visible(intent), "", "---", ""]
@@ -327,6 +392,8 @@ class DanceGitHub:
             f"Opened by {who}, which GitHub proves. The agent says its runtime is "
             f"`{_one_line(self.claimed_runtime or 'unknown', 100)}`; that name is a claim and is not proven."
         )
+        if request_owner:
+            lines += ["", "The agent asks for the repository owner to decide this. Nothing here enforces that."]
         if changes:
             lines += ["", "Changes:"]
             for ch in changes[:50]:
@@ -340,12 +407,19 @@ class DanceGitHub:
             lines += ["", "Claims (unverified: GitHub does not check Dance evidence):"]
             for c in claims[:20]:
                 op = _one_line(str(c.get("op", "assert")), 20)
-                ck = _one_line(str(c.get("kind", "note")), 20)
+                ck = _one_line(str(c.get("kind", "" if op == "retire" else "note")), 20)
                 about = _one_line(str(c.get("about", "")), 200)
                 text = _one_line(str(c.get("text", "")), 1000)
-                ev = c.get("evidence")
-                ev_note = f" Evidence given: {_one_line(_canonical(ev), 500)}" if ev else ""
-                lines.append(visible(f"- {op} {ck} about `{about}`: {text}{ev_note}"))
+                line = f"- {op} {ck + ' ' if ck else ''}about `{about}`" + (f": {text}" if text else "")
+                if "value" in c:
+                    line += f" Value: {_one_line(_canonical(c['value']), 200)}."
+                if c.get("replaces"):
+                    line += f" Says it replaces: {_one_line(', '.join(c['replaces']), 500)}."
+                if "holds_until" in c:
+                    line += f" Says it holds until: {_one_line(_canonical(c['holds_until']), 500)}."
+                if c.get("evidence"):
+                    line += f" Evidence given: {_one_line(_canonical(c['evidence']), 500)}"
+                lines.append(visible(line))
         body = "\n".join(lines)
         tail = "\n\n" + make_marker("thread", marker)
         if len(body) + len(tail) > _BODY_LIMIT:
@@ -359,12 +433,13 @@ class DanceGitHub:
             return None
 
     def _propose_issue(
-        self, kind: str, intent: str, claims: list[dict[str, Any]], participants: list[str]
+        self, kind: str, intent: str, claims: list[dict[str, Any]], participants: list[str], request_owner: bool = False
     ) -> dict[str, Any]:
         marker = self._thread_marker(kind, intent, participants)
         title = f"[{kind}] {_one_line(intent, 200)}"
         try:
-            issue = self.client.post(f"{self._r}/issues", {"title": title, "body": self._body(intent, claims, marker)})
+            body = self._body(intent, claims, marker, request_owner=request_owner)
+            issue = self.client.post(f"{self._r}/issues", {"title": title, "body": body})
         except RateLimitError:
             raise
         except GitHubError as err:
@@ -386,8 +461,9 @@ class DanceGitHub:
         index = {e["path"]: e for e in data.get("tree", []) if isinstance(e, dict) and "path" in e}
         return index, bool(data.get("truncated"))
 
-    def _lookup_path(self, tree_sha: str, path: str) -> dict[str, Any] | None:
-        """Walk the tree one folder at a time (used when the recursive tree was cut short)."""
+    def _lookup_path(self, tree_sha: str, path: str, *, strict: bool = False) -> dict[str, Any] | None:
+        """Walk the tree one folder at a time (used when the recursive tree was cut short).
+        A file where a folder was expected is returned, or with `strict` is no match."""
         current = tree_sha
         parts = path.split("/")
         for i, part in enumerate(parts):
@@ -398,7 +474,7 @@ class DanceGitHub:
             if i == len(parts) - 1:
                 return entry
             if entry.get("type") != "tree":
-                return entry  # a file where a folder was expected
+                return None if strict else entry  # a file where a folder was expected
             current = entry["sha"]
         return None
 
@@ -476,14 +552,9 @@ class DanceGitHub:
         )
         return str(commit["sha"])
 
-    def _base_entries(
-        self, changes: list[dict[str, Any]]
-    ) -> tuple[str, str, str, list[dict[str, Any]], list[tuple[int, bytes]]]:
-        """Read the base branch and turn validated changes into tree entries.
-
-        Returns (base_branch, base_sha, base_tree, entries, binary)."""
-        repo = self._repo()
-        base_branch = self.base or repo.get("default_branch") or "main"
+    def _base_head(self) -> tuple[str, str]:
+        """The base branch and the commit it points at now."""
+        base_branch = self.base or self._repo().get("default_branch") or "main"
         try:
             ref = self.client.get(f"{self._r}/git/ref/heads/{_q(base_branch)}")
         except RateLimitError:
@@ -492,9 +563,72 @@ class DanceGitHub:
             if err.status == 404:
                 raise DanceError(f"base branch {base_branch!r} not found on {self.full}") from None
             raise
-        base_sha = ref["object"]["sha"]
-        base_tree = self.client.get(f"{self._r}/git/commits/{base_sha}")["tree"]["sha"]
-        index, truncated = self._tree_index(base_tree)
+        return base_branch, ref["object"]["sha"]
+
+    def _tree_at(self, commit: str) -> tuple[str, dict[str, dict[str, Any]], bool]:
+        """(tree sha, path index, truncated) of a commit, read once. Callers do not change the index."""
+        with self._trees_lock:
+            got = self._trees.get(commit)
+            if got is not None:
+                self._trees.move_to_end(commit)
+                return got
+        tree_sha = self.client.get(f"{self._r}/git/commits/{commit}")["tree"]["sha"]
+        got = (tree_sha, *self._tree_index(tree_sha))
+        with self._trees_lock:
+            self._trees[commit] = got
+            while len(self._trees) > _TREE_CACHE:
+                self._trees.popitem(last=False)
+        return got
+
+    # -- reading files -------------------------------------------------------
+
+    def list_paths(self) -> dict[str, Any]:
+        """The regular files on the base branch: {ref, commit, paths, truncated}.
+        `truncated` means GitHub cut the listing short."""
+        ref, commit = self._base_head()
+        _, index, truncated = self._tree_at(commit)
+        paths = sorted(p for p, e in index.items() if e.get("type") == "blob" and e.get("mode") != "120000")
+        return {"ref": ref, "commit": commit, "paths": paths, "truncated": truncated}
+
+    def read_file(self, path: Any, max_bytes: int = MAX_READ_BYTES) -> dict[str, Any]:
+        """One text file on the base branch: {path, ref, commit, size, content}.
+        Raises DanceError for a missing path, a folder, a symbolic link, a
+        submodule, a file over `max_bytes` or one that is not UTF-8 text."""
+        path = _validate_path(path)
+        ref, commit = self._base_head()
+        tree_sha, index, truncated = self._tree_at(commit)
+        entry = index.get(path)
+        if entry is None and truncated:
+            entry = self._lookup_path(tree_sha, path, strict=True)
+        if entry is None:
+            raise DanceError(f"{path} is not a file on {ref}")
+        if entry.get("type") != "blob" or entry.get("mode") == "120000":
+            kind = "a symbolic link" if entry.get("mode") == "120000" else \
+                "a folder" if entry.get("type") == "tree" else "a submodule"
+            raise DanceError(f"{path} is {kind} on {ref}, not a file")
+        too_large = f"{path} is over {max_bytes} bytes, too large to read here"
+        if (entry.get("size") or 0) > max_bytes:
+            raise DanceError(too_large)
+        blob = self.client.get(f"{self._r}/git/blobs/{entry['sha']}")
+        try:
+            raw = base64.b64decode(blob.get("content") or "")
+            if len(raw) > max_bytes:
+                raise DanceError(too_large)
+            content = raw.decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            content = None
+        if content is None or "\x00" in content:
+            raise DanceError(f"{path} is not UTF-8 text")
+        return {"path": path, "ref": ref, "commit": commit, "size": len(raw), "content": content}
+
+    def _base_entries(
+        self, changes: list[dict[str, Any]]
+    ) -> tuple[str, str, str, list[dict[str, Any]], list[tuple[int, bytes]]]:
+        """Read the base branch and turn validated changes into tree entries.
+
+        Returns (base_branch, base_sha, base_tree, entries, binary)."""
+        base_branch, base_sha = self._base_head()
+        base_tree, index, truncated = self._tree_at(base_sha)
 
         entries: list[dict[str, Any]] = []
         binary: list[tuple[int, bytes]] = []
@@ -596,6 +730,7 @@ class DanceGitHub:
         changes: list[dict[str, Any]],
         claims: list[dict[str, Any]],
         participants: list[str],
+        request_owner: bool = False,
     ) -> dict[str, Any]:
         base_branch, base_sha, base_tree, entries, binary = self._base_entries(changes)
 
@@ -654,7 +789,7 @@ class DanceGitHub:
             "title": _one_line(intent, 200),
             "head": f"{head_owner}:{branch}" if via_fork else branch,
             "base": base_branch,
-            "body": self._body(intent, claims, marker, changes),
+            "body": self._body(intent, claims, marker, changes, request_owner),
         }
         if via_fork:
             payload["maintainer_can_modify"] = True
@@ -1286,31 +1421,83 @@ class DanceGitHub:
         kept = [w for w in words if w not in _STOPWORDS and ":" not in w]
         return list(dict.fromkeys(kept or words))
 
-    def ask(self, query: Any, include_notes: Any = False) -> dict[str, Any]:
-        if not isinstance(query, str) or not query.strip():
+    def ask(self, query: Any = None, include_notes: Any = False, history: Any = False, path: Any = None) -> dict[str, Any]:
+        if path is not None and not isinstance(path, str):
+            raise DanceError("path must be a string")
+        if path:
+            path = _validate_path(path)
+            query = "" if query is None else query  # a path alone is a whole question
+        if not isinstance(query, str) or not (query.strip() or path):
             raise DanceError("query must be a non-empty string")
+        searched = bool(query.strip())
         query = _QUALIFIER_RE.sub(" ", query).strip()[:256]
         words = self._words(query)
-        if not words:
+        if searched and not words:
             raise DanceError("query has no searchable words")
         result: dict[str, Any] = {
             "query": query,
             "floor": self.floor,
-            "claims": [],
-            "open_threads": self._open_threads(words),
+            "claims": [],  # nothing on GitHub is verified, asserted or supported
+            "notes": [],
+            "open_threads": self._open_threads(words) if words else [],
             "protected_classes": self._protected_classes(),
             "untrusted": UNTRUSTED_NOTICE,
         }
-        if include_notes is True:
-            claims, source = self._search_files(query, words)
-            result["claims"] = claims
-            result["source"] = source
-        else:
-            result["notes_left_out"] = (
-                "GitHub content carries no Dance evidence, so every file match is an unverified note and is left "
-                "out. Call ask again with include_notes true to see them."
+        if words:
+            result.update(self._matching_paths(query))
+            if include_notes is True:
+                result["notes"], result["source"] = self._search_files(query, words)
+            else:
+                result["notes_left_out"] = (
+                    "GitHub content carries no Dance evidence, so every file match is an unverified note and is "
+                    "left out. Call ask again with include_notes true to see them."
+                )
+        if path:
+            result["file"] = self._file_for_ask(path)
+        if history is True:
+            result["history_note"] = (
+                "This GitHub floor keeps no Dance receipts, so there is no history to return. It does not mean "
+                "nothing happened: see the repository's closed pull requests and commits."
             )
         return result
+
+    def _matching_paths(self, query: str) -> dict[str, Any]:
+        """files, files_more and files_at: the base branch's paths the query matches, best first."""
+        terms = _path_terms(query)
+        if not terms:
+            return {}
+        try:
+            listing = self.list_paths()
+        except RateLimitError:
+            raise
+        except (DanceError, GitHubError) as err:
+            return {"files_note": f"the repository's files could not be listed: {err}"}
+        scored = []
+        for p in listing["paths"]:
+            have = _path_terms(p)
+            score = sum(1 for t in terms if t in have or (len(t) >= 4 and any(h.startswith(t) for h in have)))
+            if score:
+                scored.append((-score, p))
+        found = [p for _, p in sorted(scored)]
+        out = {
+            "files": found[:MAX_ASK_FILES],
+            "files_more": max(0, len(found) - MAX_ASK_FILES),
+            "files_at": {"ref": listing["ref"], "commit": listing["commit"]},
+        }
+        if listing["truncated"]:
+            out["files_note"] = "GitHub cut the file listing short: other files may match"
+        return out
+
+    def _file_for_ask(self, path: str) -> dict[str, Any]:
+        """The file, or {path, error}: a file that cannot be read does not spoil the rest of `ask`."""
+        try:
+            return self.read_file(path)
+        except RateLimitError:
+            raise
+        except DanceError as err:
+            return {"path": path, "error": str(err)}
+        except GitHubError as err:
+            return {"path": path, "error": f"GitHub {err.status}: {err.message}"}
 
     def _protected_classes(self) -> dict[str, Any] | None:
         try:

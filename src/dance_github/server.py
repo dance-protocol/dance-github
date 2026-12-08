@@ -131,7 +131,7 @@ class McpServer:
     def _dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         a = self.adapter
         if name == "ask":
-            return a.ask(args.get("query"), args.get("include_notes", False))
+            return a.ask(args.get("query"), args.get("include_notes", False), args.get("history", False), args.get("path"))
         if name == "propose":
             return a.propose(args.get("proposal"))
         if name == "reply":

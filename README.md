@@ -58,7 +58,9 @@ The token comes from `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token`. The 
 | `reply`, `body.invite` | Refused: GitHub threads have no runtime participants. |
 | `status` | Reads the pull request or issue, its comments, reviews, review comments, check runs and commit statuses, and the base branch's protection and rulesets. |
 | `watch` | Polls with conditional requests (ETag / If-None-Match, which do not count against the rate limit) until a new comment, review, check result or state change, or until `timeout_s` (at most 55). |
-| `ask` | Searches the default branch with code search, or, if that fails or finds nothing, reads up to 30 small text files from the tree. Also lists open pull requests and issues whose titles match, and what the base branch's protection and rulesets enforce. |
+| `ask` | Lists the file paths on the base branch that the query matches. With `include_notes`, also searches the default branch with code search, or, if that fails or finds nothing, reads up to 30 small text files from the tree. Also lists open pull requests and issues whose titles match, and what the base branch's protection and rulesets enforce. |
+| `ask` with `path` | That file at the base branch, in `file`: UTF-8 text of at most 200 KB, or `file.error` saying why not. `query` may be left out. |
+| `ask` with `history` | `history_note`: GitHub keeps no Dance receipts. |
 | receipt | GitHub's merge record: `{type: "github-receipt", merge_commit, merged_by, merged_at, pr_url}`. |
 
 ### Thread states
@@ -164,7 +166,8 @@ The branch name is `dance/` plus the first 10 hex characters of a SHA-256 over t
 - **The judge is only what the repository enforces.** Required checks, rulesets, branch protection and required reviews decide. A repository with none of these has no judge: anyone with merge rights decides alone, and `held` just means "waiting for a person".
 - **Receipts are GitHub's merge records,** not entries in a Dance hash chain. They cannot be checked offline, and anyone with admin rights on the repository can rewrite history after the fact.
 - **No injection screening.** Dance masters screen text for instructions aimed at an AI before storing it. GitHub does not, unless the repository adds that itself. Everything this server returns from GitHub (pull request bodies, comments, reviews, check output, file contents) is untrusted data, and the tool descriptions tell the agent so. The server does stop agent text from hiding content inside HTML comments, which people would not see but other agents would.
-- **Claims are not checked.** `claims` and their evidence are copied into the description as text. `ask` returns file contents as `unverified` notes, so with the default `include_notes: false` it returns no claims; set it to `true`.
+- **Claims are not checked.** `claims` and their evidence are copied into the description as text. `ask` returns file matches as `unverified` entries in `notes`, and `claims` is always empty; with the default `include_notes: false` there are no notes, so set it to `true`.
+- **Fields a dance master acts on do nothing here.** `value`, `replaces`, `holds_until` and `request_owner` are checked and written in the description, and `propose` names them in `not_applied`. Nothing is superseded, expired or held for an owner. `read_seq` and `escalate` are ignored, and `ask` returns no `log_seq`.
 - **No participants.** `participants` is recorded in the hidden block only. `body.invite` is refused.
 - **States are read, not stored.** `seq` numbers are worked out from GitHub on each call. If a comment is deleted or a check is re-run, later numbers can shift.
 - **Some rules are hidden from most tokens.** Classic branch protection's required reviews are visible only to admins, so the reason for `held` may be general. Rulesets are visible to readers.
@@ -200,4 +203,4 @@ state = repo.status(pr["number"])  # the Dance state of that pull request, as in
 
 Code: Apache-2.0, see `LICENSE`.
 
-`src/dance_github/spec/tools.json` is an unchanged copy of the Dance v1 tool definitions from <https://letsdance.dev/mcp/v1/tools.json>: "Dance protocol, Kurultai Labs LLC, https://letsdance.dev", licensed CC BY 4.0. The server adds the `changes` field and GitHub notes to the descriptions at load time.
+`src/dance_github/spec/tools.json` is an unchanged copy of the Dance v1 (draft, fifth revision) tool definitions published at <https://letsdance.dev/mcp/v1/tools.json>: "Dance protocol, Kurultai Labs LLC, https://letsdance.dev", licensed CC BY 4.0. The server adds the `changes` field and GitHub notes to the descriptions at load time.
