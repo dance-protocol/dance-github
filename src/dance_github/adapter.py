@@ -476,13 +476,12 @@ class DanceGitHub:
         )
         return str(commit["sha"])
 
-    def _propose_change(
-        self,
-        intent: str,
-        changes: list[dict[str, Any]],
-        claims: list[dict[str, Any]],
-        participants: list[str],
-    ) -> dict[str, Any]:
+    def _base_entries(
+        self, changes: list[dict[str, Any]]
+    ) -> tuple[str, str, str, list[dict[str, Any]], list[tuple[int, bytes]]]:
+        """Read the base branch and turn validated changes into tree entries.
+
+        Returns (base_branch, base_sha, base_tree, entries, binary)."""
         repo = self._repo()
         base_branch = self.base or repo.get("default_branch") or "main"
         try:
@@ -526,6 +525,79 @@ class DanceGitHub:
                 parent = index.get("/".join(parts[:n]))
                 if parent is not None and parent.get("type") != "tree":
                     raise DanceError(f"cannot put {path}: {'/'.join(parts[:n])} is a file on {base_branch}")
+        return base_branch, base_sha, base_tree, entries, binary
+
+    def open_pull_request(
+        self,
+        changes: Any,
+        *,
+        branch: str,
+        title: str,
+        body: str,
+        message: str,
+    ) -> dict[str, Any]:
+        """Commit `changes` to `branch` in this repository and open a pull request.
+
+        For a caller that holds the write credential itself (a Dance floor host)
+        and writes its own title, body and commit message. No fork, no hidden
+        marker, no MCP layer. Safe to call again for the same branch: if a pull
+        request from it exists (open or closed) that one is returned with
+        `existing: true`; a branch left behind without a pull request is moved
+        to the new commit. Raises DanceError when the change cannot be made
+        (the caller should decline it) and GitHubError when GitHub failed (the
+        caller may retry).
+        """
+        if not isinstance(branch, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,200}", branch) or ".." in branch:
+            raise DanceError(f"not a usable branch name: {branch!r}")
+        found = self.client.get(f"{self._r}/pulls", params={"state": "all", "head": f"{self.owner}:{branch}"})
+        if found:
+            pr = found[0]
+            return self._opened(pr, branch, (pr.get("base") or {}).get("ref"), None, existing=True)
+        if not (self._repo().get("permissions") or {}).get("push"):
+            raise DanceError(f"this token cannot push to {self.full}; a floor host needs its own write credential")
+        checked = validate_changes(changes)
+        base_branch, base_sha, base_tree, entries, binary = self._base_entries(checked)
+        commit = self._write_commit(self.full, base_sha, base_tree, entries, binary, message)
+        try:
+            self.client.post(f"{self._r}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit})
+        except RateLimitError:
+            raise
+        except GitHubError as err:
+            if err.status != 422:
+                raise
+            # our own branch from an earlier attempt that never got its pull request
+            self.client.patch(f"{self._r}/git/refs/heads/{_q(branch)}", {"sha": commit, "force": True})
+        pr = self.client.post(
+            f"{self._r}/pulls", {"title": _one_line(title, 200), "head": branch, "base": base_branch, "body": body}
+        )
+        return self._opened(pr, branch, base_branch, base_sha, commit=commit)
+
+    @staticmethod
+    def _opened(
+        pr: dict[str, Any], branch: str, base: str | None, base_sha: str | None, *, commit: str | None = None,
+        existing: bool = False,
+    ) -> dict[str, Any]:
+        out = {
+            "number": int(pr["number"]),
+            "url": pr.get("html_url"),
+            "branch": branch,
+            "base": base,
+            "base_sha": base_sha,
+            "head_commit": commit or (pr.get("head") or {}).get("sha"),
+            "state": "merged" if pr.get("merged") or pr.get("merged_at") else pr.get("state"),
+        }
+        if existing:
+            out["existing"] = True
+        return out
+
+    def _propose_change(
+        self,
+        intent: str,
+        changes: list[dict[str, Any]],
+        claims: list[dict[str, Any]],
+        participants: list[str],
+    ) -> dict[str, Any]:
+        base_branch, base_sha, base_tree, entries, binary = self._base_entries(changes)
 
         digest_src = {
             "base": base_sha,

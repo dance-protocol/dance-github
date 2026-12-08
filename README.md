@@ -179,7 +179,22 @@ uv venv && uv pip install -e '.[test]'
 .venv/bin/python -m pytest
 ```
 
-All GitHub access goes through `GitHubClient` in `src/dance_github/github.py`. Tests swap in an in-memory fake (`tests/fake_github.py`) and never touch the network. The MCP handshake is tested end to end over OS pipes and as a subprocess.
+All GitHub access goes through `GitHubClient` in `src/dance_github/github.py`. Tests swap in an in-memory fake (`dance_github.fake.FakeGitHub`) and never touch the network. The fake can also stand behind a real `GitHubClient` (`GitHubClient(token, transport=fake.transport)`), which records every request with its headers in `fake.http`. The MCP handshake is tested end to end over OS pipes and as a subprocess.
+
+## Use from a floor host
+
+A Dance floor host that holds the only write credential for a repository can use the adapter without the MCP layer:
+
+```python
+from dance_github.adapter import DanceGitHub
+from dance_github.github import GitHubClient
+
+repo = DanceGitHub(GitHubClient(host_token), "owner/name", base="main")
+pr = repo.open_pull_request(changes, branch="dance/thr_123", title=intent, body=body, message=message)
+state = repo.status(pr["number"])  # the Dance state of that pull request, as in the table above
+```
+
+`open_pull_request` never forks and adds no hidden marker; the caller writes the title, body and commit message. Calling it again for the same branch returns the existing pull request (open, closed or merged) with `existing: true`. It raises `DanceError` when the change cannot be made and `GitHubError` when GitHub failed.
 
 ## Licences
 
