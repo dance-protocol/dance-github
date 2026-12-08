@@ -27,7 +27,7 @@ MAX_WATCH_S = 55.0  # the published Dance schema caps timeout_s at 55
 DEFAULT_WATCH_S = 25.0
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
-_THREAD_RE = re.compile(r"^(?:gh:(?P<repo>[^#\s]+))?#?(?P<num>[0-9]{1,10})$")
+_THREAD_RE = re.compile(r"^(?:gh:(?P<repo>[^#\s]+)#|#)?(?P<num>[0-9]{1,10})$")
 _MARKER_RE = re.compile(r"<!--\s*dance-(?P<tag>thread|reply) v1 (?P<json>\{.*?\})\s*-->", re.S)
 _WORD_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 _QUALIFIER_RE = re.compile(r"\b(?:repo|org|user|owner)\s*:\s*\S+", re.I)
@@ -1142,20 +1142,21 @@ class DanceGitHub:
         deadline = self._clock() + timeout
         baseline: str | None = None
         snap: dict[str, Any] | None = None
-        first = True
+        poll_now = True
         while True:
-            if not first:
+            if not poll_now:
                 remaining = deadline - self._clock()
                 if remaining <= 0:
                     return self._watch_result(thread, snap, after, timed_out=True)
                 self._sleep(min(self.poll_interval, remaining))
-            first = False
+            poll_now = False
             try:
                 current = self.status(thread)
             except RateLimitError as err:
                 remaining = deadline - self._clock()
                 if err.retry_after < remaining:
                     self._sleep(max(err.retry_after, 0.1))
+                    poll_now = True  # GitHub said when to come back; do so right away
                     continue
                 return self._watch_result(thread, snap, after, timed_out=True, retry_after=err.retry_after)
             new = [m for m in current["messages"] if m["seq"] > after]
