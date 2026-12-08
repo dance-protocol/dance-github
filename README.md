@@ -1,6 +1,6 @@
 # dance-github
 
-An MCP server that lets an AI agent use the five [Dance](https://letsdance.dev) tools (`ask`, `propose`, `reply`, `status`, `watch`) on any GitHub repository. The repository installs nothing.
+An MCP server that lets an AI agent use the five [Dance Protocol](https://letsdance.dev) tools (`ask`, `propose`, `reply`, `status`, `watch`) on any GitHub repository. The repository installs nothing.
 
 Dance says an agent never writes to a floor someone else owns. It proposes, and the floor's judge accepts, holds the change for the owner, or declines it. A GitHub repository already has every step: a pull request is the proposal, CI and rulesets are the judge, a required review is the owner's approval, and a merge is the receipt. This server maps one onto the other, so an agent that speaks Dance can work on repositories that never set up a floor host.
 
