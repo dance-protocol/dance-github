@@ -319,3 +319,14 @@ def test_ask_passes_path_and_history_through(pipes):
     assert out["isError"] is False
     assert out["structuredContent"]["file"]["content"] == "print('hello')\n"
     assert "history_note" in out["structuredContent"]
+
+
+def test_the_tools_offer_the_fifth_revision_fields_and_say_what_github_ignores():
+    tools = {t["name"]: t for t in build_tools()}
+    assert {"query", "include_notes", "history", "path"} <= set(tools["ask"]["inputSchema"]["properties"])
+    proposal = tools["propose"]["inputSchema"]["properties"]["proposal"]["properties"]
+    assert "request_owner" in proposal and "changes" in proposal
+    assert {"value", "replaces", "holds_until"} <= set(proposal["claims"]["items"]["properties"])
+    assert "not_applied" in tools["propose"]["description"]
+    assert "no log_seq" in tools["ask"]["description"]
+    assert "not signed" in tools["status"]["description"]
