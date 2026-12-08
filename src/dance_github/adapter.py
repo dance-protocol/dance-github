@@ -202,6 +202,37 @@ def validate_changes(changes: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _check_claim_fields(claims: list[dict[str, Any]]) -> list[str]:
+    """Check the claim fields a dance master acts on, and name those present."""
+    present: set[str] = set()
+    for i, c in enumerate(claims):
+        if "value" in c:
+            if c["value"] is not None and not isinstance(c["value"], (str, int, float, bool)):
+                raise DanceError(f"claims[{i}].value must be a string, number, boolean or null")
+            present.add("value")
+        if "replaces" in c:
+            ids = c["replaces"]
+            if not isinstance(ids, list) or len(ids) > 20 or not all(isinstance(x, str) for x in ids):
+                raise DanceError(f"claims[{i}].replaces must be a list of at most 20 claim ids")
+            if ids:
+                present.add("replaces")
+        if "holds_until" in c:
+            h = c["holds_until"]
+            required = {"type", "repo", "live", "commit"}
+            if (
+                not isinstance(h, dict)
+                or not required <= set(h) <= required | {"path"}
+                or not all(isinstance(v, str) for v in h.values())
+                or h["type"] != "deployed_includes"
+                or not h["live"].startswith("https://")
+            ):
+                raise DanceError(
+                    f"claims[{i}].holds_until must be {{type: deployed_includes, repo, live: https://…, commit, path?}}"
+                )
+            present.add("holds_until")
+    return sorted(present)
+
+
 class DanceGitHub:
     """Implements ask, propose, reply, status and watch on one repository."""
 
@@ -303,6 +334,10 @@ class DanceGitHub:
         participants = proposal.get("participants") or []
         if not isinstance(participants, list) or not all(isinstance(p, str) for p in participants):
             raise DanceError("proposal.participants must be a list of strings")
+        request_owner = proposal.get("request_owner", False)
+        if not isinstance(request_owner, bool):
+            raise DanceError("proposal.request_owner must be true or false")
+        not_applied = _check_claim_fields(claims) + (["request_owner"] if request_owner else [])
         changes = proposal.get("changes")
         if kind == "change":
             if not changes:
@@ -310,10 +345,23 @@ class DanceGitHub:
                     "on GitHub, kind change needs a non-empty `changes` list (files to put or delete). "
                     "To record claims or a report without file changes, use kind flag."
                 )
-            return self._propose_change(intent, validate_changes(changes), claims, participants)
-        if changes:
+            out = self._propose_change(intent, validate_changes(changes), claims, participants, request_owner)
+        elif changes:
             raise DanceError("changes only apply to kind change")
-        return self._propose_issue(kind, intent, claims, participants)
+        else:
+            out = self._propose_issue(kind, intent, claims, participants, request_owner)
+        if not_applied:
+            where = (
+                "This pull request already existed and its description was not changed."
+                if out.get("existing")
+                else "They are written in the description as unverified text."
+            )
+            out["not_applied"] = not_applied
+            out["not_applied_note"] = (
+                "This GitHub floor keeps no claims: nothing is superseded, expired or recorded as asserted, and no "
+                f"owner hold is added. The repository's reviewers decide. {where}"
+            )
+        return out
 
     def _thread_marker(self, kind: str, intent: str, participants: list[str], **extra: Any) -> dict[str, Any]:
         data = {
@@ -334,6 +382,7 @@ class DanceGitHub:
         claims: list[dict[str, Any]],
         marker: dict[str, Any],
         changes: list[dict[str, Any]] | None = None,
+        request_owner: bool = False,
     ) -> str:
         login = self._safe_login()
         lines = [visible(intent), "", "---", ""]
@@ -343,6 +392,8 @@ class DanceGitHub:
             f"Opened by {who}, which GitHub proves. The agent says its runtime is "
             f"`{_one_line(self.claimed_runtime or 'unknown', 100)}`; that name is a claim and is not proven."
         )
+        if request_owner:
+            lines += ["", "The agent asks for the repository owner to decide this. Nothing here enforces that."]
         if changes:
             lines += ["", "Changes:"]
             for ch in changes[:50]:
@@ -356,12 +407,19 @@ class DanceGitHub:
             lines += ["", "Claims (unverified: GitHub does not check Dance evidence):"]
             for c in claims[:20]:
                 op = _one_line(str(c.get("op", "assert")), 20)
-                ck = _one_line(str(c.get("kind", "note")), 20)
+                ck = _one_line(str(c.get("kind", "" if op == "retire" else "note")), 20)
                 about = _one_line(str(c.get("about", "")), 200)
                 text = _one_line(str(c.get("text", "")), 1000)
-                ev = c.get("evidence")
-                ev_note = f" Evidence given: {_one_line(_canonical(ev), 500)}" if ev else ""
-                lines.append(visible(f"- {op} {ck} about `{about}`: {text}{ev_note}"))
+                line = f"- {op} {ck + ' ' if ck else ''}about `{about}`" + (f": {text}" if text else "")
+                if "value" in c:
+                    line += f" Value: {_one_line(_canonical(c['value']), 200)}."
+                if c.get("replaces"):
+                    line += f" Says it replaces: {_one_line(', '.join(c['replaces']), 500)}."
+                if "holds_until" in c:
+                    line += f" Says it holds until: {_one_line(_canonical(c['holds_until']), 500)}."
+                if c.get("evidence"):
+                    line += f" Evidence given: {_one_line(_canonical(c['evidence']), 500)}"
+                lines.append(visible(line))
         body = "\n".join(lines)
         tail = "\n\n" + make_marker("thread", marker)
         if len(body) + len(tail) > _BODY_LIMIT:
@@ -375,12 +433,13 @@ class DanceGitHub:
             return None
 
     def _propose_issue(
-        self, kind: str, intent: str, claims: list[dict[str, Any]], participants: list[str]
+        self, kind: str, intent: str, claims: list[dict[str, Any]], participants: list[str], request_owner: bool = False
     ) -> dict[str, Any]:
         marker = self._thread_marker(kind, intent, participants)
         title = f"[{kind}] {_one_line(intent, 200)}"
         try:
-            issue = self.client.post(f"{self._r}/issues", {"title": title, "body": self._body(intent, claims, marker)})
+            body = self._body(intent, claims, marker, request_owner=request_owner)
+            issue = self.client.post(f"{self._r}/issues", {"title": title, "body": body})
         except RateLimitError:
             raise
         except GitHubError as err:
@@ -671,6 +730,7 @@ class DanceGitHub:
         changes: list[dict[str, Any]],
         claims: list[dict[str, Any]],
         participants: list[str],
+        request_owner: bool = False,
     ) -> dict[str, Any]:
         base_branch, base_sha, base_tree, entries, binary = self._base_entries(changes)
 
@@ -729,7 +789,7 @@ class DanceGitHub:
             "title": _one_line(intent, 200),
             "head": f"{head_owner}:{branch}" if via_fork else branch,
             "base": base_branch,
-            "body": self._body(intent, claims, marker, changes),
+            "body": self._body(intent, claims, marker, changes, request_owner),
         }
         if via_fork:
             payload["maintainer_can_modify"] = True

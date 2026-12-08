@@ -340,3 +340,56 @@ def test_unknown_runtime_when_client_gives_none(gh, ftime):
 def test_runtime_flag_wins_over_client_name(dance):
     dance.set_client_runtime("someone-else")
     assert dance.claimed_runtime == "claude-code"
+
+
+HOLD = {"type": "deployed_includes", "repo": "acme/widgets", "live": "https://widgets.example/health", "commit": "a" * 40}
+
+
+def test_claim_fields_a_dance_master_acts_on_are_written_as_text_and_not_applied(gh, dance):
+    claims = [
+        {"op": "assert", "about": "ops/db", "kind": "fact", "text": "Staging is db-2.", "value": "db-2",
+         "replaces": ["clm_old"], "holds_until": HOLD},
+        {"op": "retire", "about": "ops/day"},
+    ]
+    result = dance.propose(change(claims=claims, request_owner=True, read_seq=7))
+    assert result["not_applied"] == ["holds_until", "replaces", "value", "request_owner"]
+    assert "nothing is superseded" in result["not_applied_note"]
+    body = gh.pulls[("acme/widgets", 1)]["body"]
+    assert 'Staging is db-2. Value: "db-2". Says it replaces: clm_old. Says it holds until:' in body
+    assert "\n- retire about `ops/day`\n" in body
+    assert "asks for the repository owner to decide" in body
+
+    again = dance.propose(change(claims=claims, request_owner=True))
+    assert again["existing"] is True and "description was not changed" in again["not_applied_note"]
+
+
+def test_request_owner_on_a_flag_and_a_plain_proposal(gh, dance):
+    flag = dance.propose({"kind": "flag", "intent": "Look at this.", "request_owner": True})
+    assert flag["not_applied"] == ["request_owner"]
+    assert "asks for the repository owner" in gh.issues[("acme/widgets", 1)]["body"]
+    plain = dance.propose({"kind": "flag", "intent": "And this."})
+    assert "not_applied" not in plain
+    assert "asks for the repository owner" not in gh.issues[("acme/widgets", 2)]["body"]
+
+
+def test_new_claim_fields_cannot_hide_text(gh, dance):
+    claims = [{"op": "assert", "about": "x", "kind": "fact", "text": "t", "value": "<!-- hidden", "replaces": ["-->"]}]
+    dance.propose({"kind": "flag", "intent": "i", "claims": claims})
+    body = strip_markers(gh.issues[("acme/widgets", 1)]["body"])
+    assert "<!--" not in body and "-->" not in body
+
+
+@pytest.mark.parametrize("bad", [
+    {"claims": [{"value": {"a": 1}}]},
+    {"claims": [{"replaces": "clm_1"}]},
+    {"claims": [{"replaces": ["c"] * 21}]},
+    {"claims": [{"replaces": [1]}]},
+    {"claims": [{"holds_until": {"type": "deployed_includes"}}]},
+    {"claims": [{"holds_until": {**HOLD, "live": "http://widgets.example"}}]},
+    {"claims": [{"holds_until": {**HOLD, "extra": "x"}}]},
+    {"request_owner": "yes"},
+])
+def test_malformed_new_fields_are_refused_before_github(gh, dance, bad):
+    with pytest.raises(DanceError):
+        dance.propose(change(**bad))
+    assert not gh.calls
